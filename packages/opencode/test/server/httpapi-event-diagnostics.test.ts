@@ -24,43 +24,27 @@
 //        receive the same publish. If both receive: no bug. If only the
 //        callback receives: the /event handler has an acquisition race.
 import { afterEach, describe, expect } from "bun:test"
-import { Deferred, Effect, Schema } from "effect"
+import { Deferred, Effect } from "effect"
 import * as Log from "@opencode-ai/core/util/log"
 import { Bus } from "../../src/bus"
-import { type AppServices, AppRuntime } from "../../src/effect/app-runtime"
-import { InstanceRef } from "../../src/effect/instance-ref"
-import { Server } from "../../src/server/server"
 import { Event as ServerEvent } from "../../src/server/event"
-import { EventPaths } from "../../src/server/routes/instance/httpapi/groups/event"
 import { MessageV2 } from "../../src/session/message-v2"
 import { MessageID, PartID, SessionID } from "../../src/session/schema"
 import { SyncEvent } from "../../src/sync"
 import { resetDatabase } from "../fixture/db"
 import { disposeAllInstances, TestInstance } from "../fixture/fixture"
+import { inApp } from "../lib/app-runtime"
 import { it } from "../lib/effect"
+import { collectUntilEvent, openInstanceEventStream, readNextEvent, type SseEvent } from "../lib/sse"
 
 void Log.init({ print: false })
 
-const EventData = Schema.Struct({
-  id: Schema.optional(Schema.String),
-  type: Schema.String,
-  properties: Schema.Record(Schema.String, Schema.Any),
-})
-
-type SseEvent = Schema.Schema.Type<typeof EventData>
 type BusEvent = { type: string; properties: unknown }
 
 afterEach(async () => {
   await disposeAllInstances()
   await resetDatabase()
 })
-
-const inApp = <A, E>(eff: Effect.Effect<A, E, AppServices>) =>
-  Effect.flatMap(InstanceRef, (ctx) =>
-    ctx
-      ? Effect.promise(() => AppRuntime.runPromise(eff.pipe(Effect.provideService(InstanceRef, ctx))))
-      : Effect.die("InstanceRef not provided in test scope"),
-  )
 
 const publishConnected = inApp(Bus.Service.use((svc) => svc.publish(ServerEvent.Connected, {})))
 
@@ -81,60 +65,6 @@ const subscribeAllCallback = (handler: (event: BusEvent) => void) =>
     (dispose) => Effect.sync(dispose),
   )
 
-const openEventStream = (directory: string) =>
-  Effect.gen(function* () {
-    const response = yield* Effect.promise(async () =>
-      Server.Default().app.request(EventPaths.event, { headers: { "x-opencode-directory": directory } }),
-    )
-    if (!response.body) return yield* Effect.die("missing SSE response body")
-    const reader = response.body.getReader()
-    yield* Effect.addFinalizer(() => Effect.promise(() => reader.cancel().catch(() => undefined)))
-    return reader
-  })
-
-const decoder = new TextDecoder()
-
-function decodeFrame(value: Uint8Array): SseEvent[] {
-  return decoder
-    .decode(value)
-    .split(/\n\n+/)
-    .map((part) => part.trim())
-    .filter((part) => part.length > 0)
-    .map((part) => Schema.decodeUnknownSync(EventData)(JSON.parse(part.replace(/^data: /, ""))))
-}
-
-const readNextEvent = (reader: ReadableStreamDefaultReader<Uint8Array>) =>
-  Effect.promise(() => reader.read()).pipe(
-    Effect.timeoutOrElse({
-      duration: "3 seconds",
-      orElse: () => Effect.fail(new Error("timed out reading SSE chunk")),
-    }),
-    Effect.flatMap((result) => {
-      if (result.done || !result.value) return Effect.fail(new Error("event stream closed"))
-      const frames = decodeFrame(result.value)
-      if (frames.length === 0) return Effect.fail(new Error("empty SSE frame"))
-      return Effect.succeed(frames[0]!)
-    }),
-  )
-
-const collectUntilEvent = (
-  reader: ReadableStreamDefaultReader<Uint8Array>,
-  predicate: (event: SseEvent) => boolean,
-) =>
-  Effect.gen(function* () {
-    const events: SseEvent[] = []
-    while (true) {
-      const event = yield* readNextEvent(reader)
-      events.push(event)
-      if (predicate(event)) return events
-    }
-  }).pipe(
-    Effect.timeoutOrElse({
-      duration: "4 seconds",
-      orElse: () => Effect.fail(new Error("collectUntil deadline exceeded")),
-    }),
-  )
-
 const isPartUpdated = (event: { type: string }) => event.type === MessageV2.Event.PartUpdated.type
 
 describe("/event SSE delivery diagnostics", () => {
@@ -146,7 +76,7 @@ describe("/event SSE delivery diagnostics", () => {
     () =>
       Effect.gen(function* () {
         const { directory } = yield* TestInstance
-        const reader = yield* openEventStream(directory)
+        const reader = yield* openInstanceEventStream(directory)
 
         expect((yield* readNextEvent(reader)).type).toBe("server.connected")
         yield* publishConnected
@@ -161,7 +91,7 @@ describe("/event SSE delivery diagnostics", () => {
     () =>
       Effect.gen(function* () {
         const { directory } = yield* TestInstance
-        const reader = yield* openEventStream(directory)
+        const reader = yield* openInstanceEventStream(directory)
         expect((yield* readNextEvent(reader)).type).toBe("server.connected")
 
         const N = 5
@@ -182,7 +112,7 @@ describe("/event SSE delivery diagnostics", () => {
     () =>
       Effect.gen(function* () {
         const { directory } = yield* TestInstance
-        const reader = yield* openEventStream(directory)
+        const reader = yield* openInstanceEventStream(directory)
         expect((yield* readNextEvent(reader)).type).toBe("server.connected")
 
         const partID = PartID.ascending()
@@ -238,7 +168,7 @@ describe("/event SSE delivery diagnostics", () => {
         yield* subscribeAllCallback((event) => {
           if (isPartUpdated(event)) Deferred.doneUnsafe(callbackReceived, Effect.succeed(event))
         })
-        const reader = yield* openEventStream(directory)
+        const reader = yield* openInstanceEventStream(directory)
         expect((yield* readNextEvent(reader)).type).toBe("server.connected")
 
         const partID = PartID.ascending()
@@ -271,7 +201,7 @@ describe("/event SSE delivery diagnostics", () => {
         const { directory } = yield* TestInstance
         yield* inApp(Effect.void)
 
-        const reader = yield* openEventStream(directory)
+        const reader = yield* openInstanceEventStream(directory)
         expect((yield* readNextEvent(reader)).type).toBe("server.connected")
 
         const partID = PartID.ascending()
@@ -291,7 +221,7 @@ describe("/event SSE delivery diagnostics", () => {
     () =>
       Effect.gen(function* () {
         const { directory } = yield* TestInstance
-        const reader = yield* openEventStream(directory)
+        const reader = yield* openInstanceEventStream(directory)
         expect((yield* readNextEvent(reader)).type).toBe("server.connected")
 
         const callbackReceived = yield* Deferred.make<BusEvent>()
