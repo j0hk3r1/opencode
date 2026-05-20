@@ -1,5 +1,5 @@
-import { Effect, Schema } from "effect"
-import { Server } from "../../src/server/server"
+import { Effect, Queue, Schema, Stream } from "effect"
+import { HttpClient, HttpClientRequest } from "effect/unstable/http"
 import { EventPaths } from "../../src/server/routes/instance/httpapi/groups/event"
 
 export const SseEvent = Schema.Struct({
@@ -10,11 +10,8 @@ export const SseEvent = Schema.Struct({
 
 export type SseEvent = Schema.Schema.Type<typeof SseEvent>
 
-const decoder = new TextDecoder()
-
-function decodeFrame(value: Uint8Array): SseEvent[] {
-  return decoder
-    .decode(value)
+function decodeFrames(text: string): SseEvent[] {
+  return text
     .split(/\n\n+/)
     .map((part) => part.trim())
     .filter((part) => part.length > 0)
@@ -22,48 +19,45 @@ function decodeFrame(value: Uint8Array): SseEvent[] {
 }
 
 /**
- * Opens a scoped reader on the in-process `/event` SSE handler for the given
- * instance directory. The reader is cancelled when the scope closes.
+ * Opens a scoped subscription to the instance `/event` SSE stream and returns
+ * a Queue of decoded events. The underlying request and decoder fiber are
+ * released when the test scope closes.
  */
 export const openInstanceEventStream = (directory: string) =>
   Effect.gen(function* () {
-    const response = yield* Effect.promise(async () =>
-      Server.Default().app.request(EventPaths.event, { headers: { "x-opencode-directory": directory } }),
+    const response = yield* HttpClientRequest.get(EventPaths.event).pipe(
+      HttpClientRequest.setHeader("x-opencode-directory", directory),
+      HttpClient.execute,
     )
-    if (!response.body) return yield* Effect.die("missing SSE response body")
-    const reader = response.body.getReader()
-    yield* Effect.addFinalizer(() => Effect.promise(() => reader.cancel().catch(() => undefined)))
-    return reader
+    const queue = yield* Queue.unbounded<SseEvent>()
+    yield* response.stream.pipe(
+      Stream.decodeText({ encoding: "utf-8" }),
+      Stream.flatMap((text) => Stream.fromIterable(decodeFrames(text))),
+      Stream.runForEach((event) => Queue.offer(queue, event)),
+      Effect.forkScoped,
+    )
+    return queue
   })
 
-export const readNextEvent = (reader: ReadableStreamDefaultReader<Uint8Array>) =>
-  Effect.promise(() => reader.read()).pipe(
+export const readNextEvent = (queue: Queue.Queue<SseEvent>) =>
+  Queue.take(queue).pipe(
     Effect.timeoutOrElse({
       duration: "3 seconds",
-      orElse: () => Effect.fail(new Error("timed out reading SSE chunk")),
-    }),
-    Effect.flatMap((result) => {
-      if (result.done || !result.value) return Effect.fail(new Error("event stream closed"))
-      const frames = decodeFrame(result.value)
-      if (frames.length === 0) return Effect.fail(new Error("empty SSE frame"))
-      return Effect.succeed(frames[0]!)
+      orElse: () => Effect.fail(new Error("timed out reading SSE event")),
     }),
   )
 
-export const collectUntilEvent = (
-  reader: ReadableStreamDefaultReader<Uint8Array>,
-  predicate: (event: SseEvent) => boolean,
-) =>
+export const collectUntilEvent = (queue: Queue.Queue<SseEvent>, predicate: (event: SseEvent) => boolean) =>
   Effect.gen(function* () {
     const events: SseEvent[] = []
     while (true) {
-      const event = yield* readNextEvent(reader)
+      const event = yield* readNextEvent(queue)
       events.push(event)
       if (predicate(event)) return events
     }
   }).pipe(
     Effect.timeoutOrElse({
       duration: "4 seconds",
-      orElse: () => Effect.fail(new Error("collectUntil deadline exceeded")),
+      orElse: () => Effect.fail(new Error("collectUntilEvent deadline exceeded")),
     }),
   )
